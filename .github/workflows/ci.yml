@@ -16,8 +16,9 @@ jobs:
       - name: Install CJK fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-noto-cjk
+          sudo apt-get install -y fonts-noto-cjk fonts-unifont
           test -f /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+          test -f /usr/share/fonts/opentype/unifont/unifont.otf
       - name: gofmt check
         run: |
           test -z "$(gofmt -l . )" || { gofmt -l .; exit 1; }
