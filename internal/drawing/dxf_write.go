@@ -42,7 +42,7 @@ import (
 	"strings"
 )
 
-// WriteDXF 将文档导出为 ASCII DXF 写入 w（R2000 风格段结构）。
+// WriteDXF 将文档导出为 ASCII DXF 写入 w（R2000 风格段结构）；当前不支持 MINSERT 写出，遇到即返回错误以避免丢失阵列及扩展语义。
 func WriteDXF(doc *Document, w io.Writer) error {
 	if doc == nil {
 		return errors.New("cad: 文档为空，无法写出 DXF")
@@ -70,7 +70,10 @@ func WriteDXF(doc *Document, w io.Writer) error {
 		}
 	}
 	x.str(0, "EOF")
-	x.Err = x.W.Flush()
+	flushErr := x.W.Flush()
+	if x.Err == nil {
+		x.Err = flushErr
+	}
 	return x.Err
 }
 
@@ -230,6 +233,18 @@ func (x *DxfWriter) vec3(code int, p entity.Point3) {
 	x.flt(code, p.X)
 	x.flt(code+10, p.Y)
 	x.flt(code+20, p.Z)
+}
+
+// dxfBaseExtrusion 从实体公共扩展字段读取 DXF 挤出方向。
+func dxfBaseExtrusion(base *entity.BaseEntity) (entity.Point3, bool) {
+	if base == nil || base.Extra == nil {
+		return entity.Point3{}, false
+	}
+	values, ok := base.Extra["extrusion"].([]float64)
+	if !ok || len(values) != 3 {
+		return entity.Point3{}, false
+	}
+	return entity.Point3{X: values[0], Y: values[1], Z: values[2]}, true
 }
 
 // radDeg 写角度组码（50-54）：弧度 → 度（对齐 VALUE_BD 的 rad2deg 分支）。
@@ -698,7 +713,8 @@ func (x *DxfWriter) subclass(name string) {
 	x.str(100, name)
 }
 
-// writeEntity 单实体分派写出。
+// writeEntity 单实体分派写出；当前模型虽保留部分 MINSERT 阵列参数，
+// 写出尚未覆盖其完整语义，故一律拒绝，避免降级或字段丢失。
 func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 	if x.Err != nil {
 		return
@@ -713,11 +729,17 @@ func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 		x.subclass("AcDbLine")
 		x.pt3(10, e.Start)
 		x.pt3(11, e.End)
+		if extrusion, ok := dxfBaseExtrusion(base); ok {
+			x.vec3(210, extrusion)
+		}
 	case *entity.EntCircle:
 		x.entityHead(base, "CIRCLE", pspace)
 		x.subclass("AcDbCircle")
 		x.pt3(10, e.Center)
 		x.flt(40, e.Radius)
+		if extrusion, ok := dxfBaseExtrusion(base); ok {
+			x.vec3(210, extrusion)
+		}
 	case *entity.EntArc:
 		x.entityHead(base, "ARC", pspace)
 		x.subclass("AcDbCircle")
@@ -726,11 +748,17 @@ func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 		x.subclass("AcDbArc")
 		x.radDeg(50, e.AngleStart)
 		x.radDeg(51, e.AngleEnd)
+		if extrusion, ok := dxfBaseExtrusion(base); ok {
+			x.vec3(210, extrusion)
+		}
 	case *entity.EntPoint:
 		x.entityHead(base, "POINT", pspace)
 		x.subclass("AcDbPoint")
 		x.pt3(10, e.Location)
 		x.radDeg(50, e.Rotation)
+		if extrusion, ok := dxfBaseExtrusion(base); ok {
+			x.vec3(210, extrusion)
+		}
 	case *entity.EntEllipse:
 		x.entityHead(base, "ELLIPSE", pspace)
 		x.subclass("AcDbEllipse")
@@ -739,12 +767,17 @@ func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 		x.flt(40, e.Ratio)
 		x.flt(41, e.StartAng)
 		x.flt(42, e.EndAng)
+		if e.Extrusion != (entity.Point3{}) {
+			x.vec3(210, e.Extrusion)
+		} else if extrusion, ok := dxfBaseExtrusion(base); ok {
+			x.vec3(210, extrusion)
+		}
 	case *entity.EntLwPolyline:
 		x.entityHead(base, "LWPOLYLINE", pspace)
 		x.subclass("AcDbPolyline")
 		x.codeValue(90, int64(len(e.Vertices)))
 		closed := int64(0)
-		if e.IsClosedByGeometry() {
+		if e.IsClosed() {
 			closed = 1
 		}
 		x.codeValue(70, closed)
@@ -760,6 +793,9 @@ func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 			if i < len(e.Bulges) && e.Bulges[i] != 0 {
 				x.flt(42, e.Bulges[i])
 			}
+		}
+		if e.Extrusion != (entity.Point3{}) {
+			x.vec3(210, e.Extrusion)
 		}
 	case *entity.EntText:
 		x.entityHead(base, "TEXT", pspace)
@@ -799,6 +835,10 @@ func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 		x.dxfLongText(e.Text)
 		x.styleWrite()
 	case *entity.EntInsert:
+		if e.TypeName == "MINSERT" {
+			x.Fail(fmt.Errorf("cad: DXF 写出不支持 MINSERT，拒绝丢失阵列参数及扩展语义"))
+			return
+		}
 		x.entityHead(base, "INSERT", pspace)
 		x.subclass("AcDbBlockReference")
 		x.str(2, x.blockName(e.BlockHeader))
@@ -807,6 +847,9 @@ func (x *DxfWriter) writeEntity(ent any, pspace bool) {
 		x.flt(42, e.Scale.Y)
 		x.flt(43, e.Scale.Z)
 		x.radDeg(50, e.Rotation)
+		if e.Extrusion != (entity.Point3{}) {
+			x.vec3(210, e.Extrusion)
+		}
 	case *entity.EntAttrib:
 		x.entityHead(base, "ATTRIB", pspace)
 		x.subclass("AcDbAttribute")
@@ -1261,6 +1304,9 @@ func (x *DxfWriter) writePolyline2d(e *entity.EntPolyline2d, pspace bool) {
 	}
 	if e.WidthEnd != 0 {
 		x.flt(41, e.WidthEnd)
+	}
+	if e.Extrusion != (entity.Point3{}) {
+		x.vec3(210, e.Extrusion)
 	}
 	for _, h := range e.OwnedHandles {
 		v, ok := x.verts.v2[h]

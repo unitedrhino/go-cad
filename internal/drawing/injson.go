@@ -591,11 +591,26 @@ var jsonEntityBuilders = map[string]jsonEntityBuilder{
 }
 
 // buildJSONEntity 按 gold entity 名分发构造；未注册类型返回 nil。
+// MINSERT 复用 INSERT 构建器，构造后按实际 gold 名恢复 TypeName
+// （jsonBase 内部按注册键硬编码，直接构建会把 MINSERT 误写成 INSERT）。
 func buildJSONEntity(o JsonObject, name string) any {
-	if b, ok := jsonEntityBuilders[name]; ok {
-		return b(o)
+	b, ok := jsonEntityBuilders[name]
+	if !ok {
+		if name == "MINSERT" {
+			b, ok = jsonEntityBuilders["INSERT"], true
+		}
+		if !ok {
+			return nil
+		}
 	}
-	return nil
+	ent := b(o)
+	if name == "MINSERT" {
+		if ins, ok := ent.(*entity.EntInsert); ok {
+			ins.TypeName = "MINSERT"
+			ins.BaseEntity.TypeName = "MINSERT"
+		}
+	}
+	return ent
 }
 
 // jsonWithExtra 将 gold 条目中实际存在的扩展键填入 base.extra（键名与
@@ -656,9 +671,10 @@ func jsonBuildPoint(o JsonObject) any {
 
 func jsonBuildEllipse(o JsonObject) any {
 	return &entity.EntEllipse{
-		BaseEntity: jsonBase(o, "ELLIPSE"),
+		BaseEntity: jsonWithExtra(jsonBase(o, "ELLIPSE"), o, "extrusion"),
 		Center:     o.p3("center"),
 		MajorAxis:  o.p3("sm_axis"),
+		Extrusion:  o.p3("extrusion"),
 		Ratio:      o.f64("axis_ratio"),
 		StartAng:   o.f64("start_angle"),
 		EndAng:     o.f64("end_angle"),
@@ -666,10 +682,12 @@ func jsonBuildEllipse(o JsonObject) any {
 }
 
 func jsonBuildLwPolyline(o JsonObject) any {
-	// gold flag 键即解码侧 flags；points 数组为顶点（bulges 缺失段按 0 对齐）
+	// gold flag 保留 DWG 原始 flags，0x200 表示闭合；points 数组为顶点（bulges 缺失段按 0 对齐）
 	e := &entity.EntLwPolyline{
-		BaseEntity: jsonBase(o, "LWPOLYLINE"),
+		BaseEntity: jsonWithExtra(jsonBase(o, "LWPOLYLINE"), o, "extrusion"),
 		Flags:      uint16(o.i64("flag")),
+		Closed:     uint16(o.i64("flag"))&0x200 != 0,
+		Extrusion:  o.p3("extrusion"),
 		Vertices:   o.p2s("points"),
 		Bulges:     o.f64s("bulges"),
 		Elevation:  o.f64("elevation"),
@@ -724,8 +742,11 @@ func JsonBuildMText(o JsonObject) any {
 
 func jsonBuildInsert(o JsonObject) any {
 	// attribs 由 linkJSONAttribs 后处理按 ATTRIB owner 归属回填；
-	// scale_flag/has_attribs 入 extra（entityField 导出口径与解码侧一致）
-	return &entity.EntInsert{
+	// scale_flag/has_attribs 入 extra（entityField 导出口径与解码侧一致）。
+	// INSERT/MINSERT 共用本构建；MINSERT 的 TypeName 由 buildJSONEntity
+	// 按实际 gold 名恢复。若 JSON 有行列与间距字段则保留字段值，缺少行列
+	// 参数时不补猜测值；当前写出端遇到 MINSERT 一律拒绝。
+	ins := &entity.EntInsert{
 		BaseEntity:  jsonWithExtra(jsonBase(o, "INSERT"), o, "scale_flag", "has_attribs"),
 		Position:    o.p3("ins_pt"),
 		Scale:       o.p3("scale"),
@@ -734,6 +755,30 @@ func jsonBuildInsert(o JsonObject) any {
 		BlockHeader: o.Handle("block_header"),
 		Seqend:      o.Handle("seqend"),
 	}
+	if o.has("rows") {
+		ins.ArrayRows = o.i64("rows")
+	} else if o.has("num_rows") {
+		ins.ArrayRows = o.i64("num_rows")
+	}
+	if o.has("cols") {
+		ins.ArrayCols = o.i64("cols")
+	} else if o.has("num_cols") {
+		ins.ArrayCols = o.i64("num_cols")
+	}
+	if o.has("row_spacing") {
+		ins.ArrayRowSpacing = o.f64("row_spacing")
+	}
+	if o.has("col_spacing") {
+		ins.ArrayColSpacing = o.f64("col_spacing")
+	}
+	// JSON 来源只有同时提供行数和列数时才视为阵列参数完整；TypeName=MINSERT
+	// 本身不足以推断阵列维度，缺少参数时由写出端拒绝而不补猜测值。
+	hasRows := o.has("rows") || o.has("num_rows")
+	hasCols := o.has("cols") || o.has("num_cols")
+	if hasRows && hasCols {
+		ins.IsArray = true
+	}
+	return ins
 }
 
 func jsonBuildAttrib(o JsonObject) any {
@@ -869,6 +914,7 @@ func jsonBuildSpline(o JsonObject) any {
 		BaseEntity:    jsonBase(o, "SPLINE"),
 		Scenario:      uint32(o.i64("scenario")),
 		Degree:        uint32(o.i64("degree")),
+		Rational:      o.boolean("rational"),
 		FitTolerance:  o.f64("fit_tol"),
 		KnotTolerance: o.f64("knot_tol"),
 		CtrlTolerance: o.f64("ctrl_tol"),

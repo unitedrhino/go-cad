@@ -509,11 +509,15 @@ func patchRL(w *bitstream.EncWriter, bitOff uint64, v uint32) {
 // （字节对齐）：BS 类型码 + RL bitsize（占位后回填，两遍法）+ 公共头 +
 // 专有字段 + handle 流。bitsize 语义与读侧一致：handle 流起点在 body 内
 // 的绝对位（含 BS 类型码前导）。dyn 为动态类名 → 已分配类型码映射
-// （writeDwgForwardR2000 按文档实际出现的动态类分配）。
+// （writeDwgForwardR2000 按文档实际出现的动态类分配）；MINSERT 在模型中
+// 暂以 INSERT 承载，写出时必须报错以避免丢失阵列参数。
 func encodeForwardEntityBody(ent any, ver container.DwgVersion, dyn map[string]uint16) ([]byte, error) {
 	b := entity.EntityBase(ent)
 	if b == nil || b.Handle == 0 {
 		return nil, fmt.Errorf("cad: 正向编码缺少实体句柄")
+	}
+	if insert, ok := ent.(*entity.EntInsert); ok && insert.TypeName == "MINSERT" {
+		return nil, fmt.Errorf("cad: DWG 正向写出不支持 MINSERT，拒绝丢失阵列参数")
 	}
 	name, typeCode := fwdEntityKind(ent)
 	if name == "" {
@@ -654,6 +658,9 @@ func encFwdEllipse(w *bitstream.EncWriter, ent any, _ container.DwgVersion) erro
 	write3BD(w, e.Center)
 	write3BD(w, e.MajorAxis)
 	ex := fwdExtraVec(&e.BaseEntity, "extrusion", entity.Point3{X: 0, Y: 0, Z: 1})
+	if e.Extrusion != (entity.Point3{}) {
+		ex = e.Extrusion
+	}
 	write3BD(w, ex)
 	w.WriteBD(e.Ratio)
 	w.WriteBD(e.StartAng)
@@ -744,12 +751,19 @@ func encFwdMText(w *bitstream.EncWriter, ent any, ver container.DwgVersion) erro
 	return nil
 }
 
+// dwgLwPolylineClosedFlag 是 DWG LWPOLYLINE 位流中的闭合标志；DXF 组码 70 使用 bit 0。
+const dwgLwPolylineClosedFlag uint16 = 0x200
+
 // encFwdLwPolyline LWPOLYLINE：标志驱动的可选段 + 顶点差分数组
 // （首点绝对 RD，其余 DD 相对前点）。标志位按内容反推（0x01 挤出 3BD、
-// 0x02 厚度、0x04 常量宽、0x08 标高、0x10 凸度、0x20 段宽）。
+// 0x02 厚度、0x04 常量宽、0x08 标高、0x10 凸度、0x20 段宽、0x200 闭合）；
+// 挤出优先取 EntLwPolyline.Extrusion，缺失时回退到公共扩展字段。
 func encFwdLwPolyline(w *bitstream.EncWriter, ent any, ver container.DwgVersion) error {
 	e := ent.(*entity.EntLwPolyline)
 	ex := fwdExtraVec(&e.BaseEntity, "extrusion", entity.Point3{X: 0, Y: 0, Z: 1})
+	if e.Extrusion != (entity.Point3{}) {
+		ex = e.Extrusion
+	}
 	thickness := fwdExtraF(&e.BaseEntity, "thickness", e.Thickness)
 	var flags uint16
 	numBulges := 0
@@ -775,6 +789,9 @@ func encFwdLwPolyline(w *bitstream.EncWriter, ent any, ver container.DwgVersion)
 	}
 	if len(e.Widths) > 0 {
 		flags |= 0x20
+	}
+	if e.IsClosed() {
+		flags |= dwgLwPolylineClosedFlag
 	}
 	w.WriteBS(flags)
 	if flags&0x04 != 0 {
@@ -814,7 +831,8 @@ func encFwdLwPolyline(w *bitstream.EncWriter, ent any, ver container.DwgVersion)
 }
 
 // encFwdInsert INSERT：插入点 + BB 缩放标志（差分/全 1）+ 旋转 + 挤出 +
-// 属性存在位。块头与属性句柄在 handle 流（encFwdInsertHandles）。
+// 属性存在位。挤出优先取 EntInsert.Extrusion，缺失时回退到公共扩展字段；
+// 块头与属性句柄在 handle 流（encFwdInsertHandles）。
 func encFwdInsert(w *bitstream.EncWriter, ent any, _ container.DwgVersion) error {
 	e := ent.(*entity.EntInsert)
 	write3BD(w, e.Position)
@@ -832,6 +850,9 @@ func encFwdInsert(w *bitstream.EncWriter, ent any, _ container.DwgVersion) error
 	}
 	w.WriteBD(e.Rotation)
 	ex := fwdExtraVec(&e.BaseEntity, "extrusion", entity.Point3{X: 0, Y: 0, Z: 1})
+	if e.Extrusion != (entity.Point3{}) {
+		ex = e.Extrusion
+	}
 	write3BD(w, ex) // 读侧 INSERT 挤出为 3BD（无 BE 前导位）
 	w.WriteB(len(e.Attribs) > 0)
 	return nil

@@ -54,6 +54,10 @@ type Document struct {
 	Xrecs        map[uint64]*object.ObjXrecord // LAYER handle → 颜色
 	skipped      int                           // 解码失败被跳过的对象数
 	ByHandle     map[uint64]any                // 实体句柄 → 实体对象（审计/round-trip 用）
+	// UnsupportedEntityCounts 记录 DXF 模型空间中解析器未建模并跳过的实体类型数量。
+	UnsupportedEntityCounts map[string]int
+	// UnsupportedBlockEntityCounts 按块句柄记录块定义中解析器跳过的实体类型数量。
+	UnsupportedBlockEntityCounts map[uint64]map[string]int
 	// debugFailures 调试：按句柄记录解码失败原因。
 	debugFailures map[uint64]string
 	// r2000Raw R2000/R13/R14 容器的原始写出素材（段整段字节、对象区整块
@@ -1190,7 +1194,7 @@ func dxfOf(d *Document, ent any, base *entity.BaseEntity) map[string]any {
 		}
 		dxf["own_points"] = pts
 		dxf["own_flags"] = int64(e.Flags)
-		dxf["closed"] = e.IsClosedByGeometry()
+		dxf["closed"] = e.IsClosed()
 	case *entity.EntText:
 		dxf["text"] = e.Text
 		dxf["insert"] = p3slice(e.Insertion)

@@ -960,12 +960,15 @@ type EntEllipse struct {
 	EndAng    float64
 }
 
-// entLwPolyline 优化多段线：顶点 + 凸度（bulge）+ 段宽。
-// 位流 flags 的 bit0 是「extrusion 3BD 存在」；闭合与否
-// 由几何判定（首尾顶点重合），DXF 70 组码不在位流中。
+// entLwPolyline 优化多段线：顶点、凸度、闭合状态、挤出向量与段宽。
+// Flags 保存 DWG 位流原始位或 DXF 组码 70 原值（两者位义不同：DWG 的
+// 0x200 为 closed，DXF 的 bit 0 为 closed）；Closed 为归一化闭合状态，
+// 由各解码侧按自身语义映射。
 type EntLwPolyline struct {
 	BaseEntity
 	Flags      uint16
+	Closed     bool   // 归一化闭合状态：DXF 为组码 70 bit 0，DWG 为位流 0x200
+	Extrusion  Point3 // 挤出方向；默认值为 (0,0,1)
 	Vertices   []Point2
 	Bulges     []float64     // 与 vertices 对齐（缺失补 0）
 	Widths     []lwPolyWidth // flag&32（R2000 HAS_NUM_WIDTHS）时的逐段起端/末端宽
@@ -980,14 +983,18 @@ type lwPolyWidth struct {
 	End   float64
 }
 
-// isClosedByGeometry 首尾顶点重合即闭合。
+// IsClosedByGeometry 判断多段线首尾顶点是否精确重合。
 func (e *EntLwPolyline) IsClosedByGeometry() bool {
-	if len(e.Vertices) < 2 {
+	if e == nil || len(e.Vertices) < 2 {
 		return false
 	}
-	f, l := e.Vertices[0], e.Vertices[len(e.Vertices)-1]
-	d := math.Abs(f.X-l.X) + math.Abs(f.Y-l.Y)
-	return d < 1e-9
+	first, last := e.Vertices[0], e.Vertices[len(e.Vertices)-1]
+	return first.X == last.X && first.Y == last.Y
+}
+
+// IsClosed 判断多段线是否显式闭合或首尾顶点精确重合。
+func (e *EntLwPolyline) IsClosed() bool {
+	return e != nil && (e.Closed || e.IsClosedByGeometry())
 }
 
 // entText 单行文本。
@@ -1030,6 +1037,16 @@ type EntInsert struct {
 	BlockHeader uint64
 	Attribs     []uint64 // 关联 ATTRIB 的句柄
 	Seqend      uint64   // SEQEND 结束句柄（handle 流 attribs 后，gold seqend 键导出）
+
+	// ---- MINSERT 阵列参数（DWG 位流未保留此字段组）----
+	// DXF 解析始终保留 MINSERT 语义；JSON 仅在行列参数齐备时标记
+	// IsArray。渲染按单实例展开以延续旧行为，DXF 写出暂拒绝 MINSERT，
+	// GeoJSON 则以 array_insert_unsupported 诊断避免静默漏掉阵列实例。
+	IsArray         bool    // 是否为矩形阵列插入（MINSERT）
+	ArrayRows       int64   // 阵列行数（DXF 组码 71）
+	ArrayCols       int64   // 阵列列数（DXF 组码 70）
+	ArrayRowSpacing float64 // 阵列行距（DXF 组码 45）
+	ArrayColSpacing float64 // 阵列列距（DXF 组码 44）
 }
 
 // entAttrib 块属性文本（ATTDEF 复用，prompt/default_value 仅 ATTDEF 有值）。
@@ -1928,14 +1945,17 @@ func decodeEllipse(r *bitstream.BitStream, Head *CommonEntityHead) (any, error) 
 
 // LWPOLYLINE 位流 flags 位定义（ODA 规范）。
 const (
-	lwFlagHasNormal = 0x01 // 存在 extrusion（spec FIELD_3BD，无 BE 默认前缀位）
-	lwFlagHasWidth  = 0x04 // 存在固定宽度
-	lwFlagHasBulges = 0x10 // 存在凸度数组
+	lwFlagHasNormal = 0x01  // 存在 extrusion（spec FIELD_3BD，无 BE 默认前缀位）
+	lwFlagHasWidth  = 0x04  // 存在固定宽度
+	lwFlagHasBulges = 0x10  // 存在凸度数组
+	lwFlagClosed    = 0x200 // DWG 位流闭合位（DXF 组码 70 为 bit 0，语义相同）
 )
 
 // decodeLwPolyline LWPOLYLINE：标志驱动的可选段 + 顶点数组。
 // r2000Plus 区分顶点编码：R2000+ 为 2DD 差分（首点绝对），R13/R14 为
 // 2RD 逐点无条件双精度（对齐 dwg.spec LWPOLYLINE 的 VERSIONS 分支）。
+// Flags 中的 DWG 0x200 位表示闭合（LibreDWG dwg.spec：bit 512 closed），
+// 与 DXF 组码 70 的 bit 0 同义，解码时归一化到 Closed。
 func decodeLwPolyline(r *bitstream.BitStream, Head *CommonEntityHead, codepage uint16, r2000Plus bool) (any, error) {
 	Flags, err := r.ReadBS()
 	if err != nil {
@@ -1962,13 +1982,16 @@ func decodeLwPolyline(r *bitstream.BitStream, Head *CommonEntityHead, codepage u
 			return nil, err
 		}
 	}
+	Extrusion := Point3{Z: 1}
 	if Flags&0x01 != 0 {
 		// extrusion 是 FIELD_3BD（3×BD 独立编码，无 BE 的默认前缀位）：
 		// dwg.spec 注明该位与 DXF closed 512 冲突，fzw h=6610926 实证
 		// (0,0,-1) 占 70bit（2+2+66），多读 1 位即令 num_points 错位
-		if _, _, _, err := r.Read3BD(); err != nil { // extrusion
-			return nil, err
+		ex, ey, ez, extrusionErr := r.Read3BD()
+		if extrusionErr != nil {
+			return nil, extrusionErr
 		}
+		Extrusion = Point3{X: ex, Y: ey, Z: ez}
 	}
 	vertCount, err := r.ReadBL()
 	if err != nil {
@@ -2068,6 +2091,8 @@ func decodeLwPolyline(r *bitstream.BitStream, Head *CommonEntityHead, codepage u
 	return &EntLwPolyline{
 		BaseEntity: BaseEntity{Handle: Head.Handle, Color: Head.Color, Layer: Layer, Owner: Owner, Mode: Head.EntityMode},
 		Flags:      Flags,
+		Closed:     Flags&lwFlagClosed != 0,
+		Extrusion:  Extrusion,
 		Vertices:   Vertices,
 		Bulges:     Bulges,
 		Widths:     Widths,

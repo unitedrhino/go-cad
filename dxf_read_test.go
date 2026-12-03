@@ -11,6 +11,7 @@ package cad
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"github.com/unitedrhino/go-cad/internal/drawing"
 	"github.com/unitedrhino/go-cad/internal/entity"
@@ -1178,8 +1179,11 @@ func TestParseDXFSyntheticMinimal(t *testing.T) {
 		if len(lw.Vertices) != 3 || len(lw.Bulges) != 3 {
 			t.Fatalf("LWPOLYLINE 顶点/凸度数不符: %d/%d", len(lw.Vertices), len(lw.Bulges))
 		}
-		if lw.ConstWidth != 0.5 || lw.Flags&1 == 0 {
-			t.Errorf("LWPOLYLINE 常量宽/闭合标志不符: w=%v flags=%d", lw.ConstWidth, lw.Flags)
+		if lw.ConstWidth != 0.5 || lw.Flags&1 == 0 || !lw.Closed {
+			t.Errorf("LWPOLYLINE 常量宽/闭合标志不符: w=%v flags=%d closed=%t", lw.ConstWidth, lw.Flags, lw.Closed)
+		}
+		if lw.Extrusion != (entity.Point3{Z: 1}) {
+			t.Errorf("LWPOLYLINE 默认挤出方向不符: %+v", lw.Extrusion)
 		}
 		if lw.Bulges[1] != 0.25 || lw.Bulges[0] != 0 || lw.Bulges[2] != 0 {
 			t.Errorf("LWPOLYLINE 凸度对齐不符: %v", lw.Bulges)
@@ -1256,6 +1260,132 @@ func TestParseDXFSyntheticMinimal(t *testing.T) {
 		}
 	} else {
 		t.Errorf("ELLIPSE 数期望 1 得到 %d", len(es))
+	}
+}
+
+// TestParseDXFMInsertAndUnsupportedCount 验证 MINSERT 保留类型并由 GeoJSON 导出诊断，未知类型也记录数量。
+func TestParseDXFMInsertAndUnsupportedCount(t *testing.T) {
+	source := "  0\nSECTION\n  2\nENTITIES\n" +
+		"  0\nMINSERT\n  5\nA0\n  2\nBLOCK_A\n 10\n1\n 20\n2\n 30\n0\n" +
+		" 41\n1\n 42\n1\n 43\n0\n 70\n2\n 71\n3\n 44\n4\n 45\n5\n 210\n1\n 220\n0\n 230\n0\n" +
+		"  0\nACAD_PROXY\n  5\nA1\n  8\n0\n" +
+		"  0\nENDSEC\n  0\nEOF\n"
+	doc, err := ParseDXF([]byte(source))
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if len(doc.ModelSpace) != 1 {
+		t.Fatalf("模型空间应保留 MINSERT，实际数量=%d", len(doc.ModelSpace))
+	}
+	insert, ok := doc.ModelSpace[0].(*entity.EntInsert)
+	if !ok || insert.TypeName != "MINSERT" {
+		t.Fatalf("MINSERT 类型未保留: %T %+v", doc.ModelSpace[0], insert)
+	}
+	if insert.Extrusion != (entity.Point3{X: 1}) {
+		t.Fatalf("INSERT extrusion 组码 210 未保留: %+v", insert.Extrusion)
+	}
+	if doc.UnsupportedEntityCounts["ACAD_PROXY"] != 1 {
+		t.Fatalf("解析器跳过实体计数不符: %+v", doc.UnsupportedEntityCounts)
+	}
+	var output bytes.Buffer
+	stats, err := WriteGeoJSON(doc, &output, GeoJSONOptions{Mode: GeoJSONModeCAD})
+	if err != nil {
+		t.Fatalf("导出失败: %v", err)
+	}
+	codes := map[string]bool{}
+	for _, diagnostic := range stats.Diagnostics {
+		codes[diagnostic.Code] = true
+	}
+	if stats.Complete || stats.Skipped["MINSERT"] != 1 || stats.Skipped["ACAD_PROXY"] != 1 || !codes["array_insert_unsupported"] || !codes["parser_unsupported_entity"] {
+		t.Fatalf("MINSERT 与解析器跳过实体诊断不完整: %+v", stats)
+	}
+}
+
+// TestDXFUnsupportedBlockEntityScope 验证未引用块不会误报，引用块中的未知图元仍会诊断。
+func TestDXFUnsupportedBlockEntityScope(t *testing.T) {
+	withEntity := func(entityRecord string) []byte {
+		source := "  0\nSECTION\n  2\nBLOCKS\n" +
+			"  0\nBLOCK\n  5\n10\n  2\nUNREF\n 10\n0\n 20\n0\n 30\n0\n" +
+			"  0\nACAD_PROXY\n  5\n11\n  8\n0\n" +
+			"  0\nENDBLK\n  5\n12\n  0\nENDSEC\n" +
+			"  0\nSECTION\n  2\nENTITIES\n" + entityRecord + "  0\nENDSEC\n  0\nEOF\n"
+		return []byte(source)
+	}
+	line := "  0\nLINE\n  5\n20\n  8\n0\n 10\n0\n 20\n0\n 11\n1\n 21\n1\n"
+	unreferenced, err := ParseDXF(withEntity(line))
+	if err != nil {
+		t.Fatalf("解析未引用块失败: %v", err)
+	}
+	if len(unreferenced.UnsupportedEntityCounts) != 0 || unreferenced.UnsupportedBlockEntityCounts[0x10]["ACAD_PROXY"] != 1 {
+		t.Fatalf("未知块图元计数作用域不符: model=%+v blocks=%+v", unreferenced.UnsupportedEntityCounts, unreferenced.UnsupportedBlockEntityCounts)
+	}
+	var output bytes.Buffer
+	stats, err := WriteGeoJSON(unreferenced, &output, GeoJSONOptions{Mode: GeoJSONModeCAD})
+	if err != nil || !stats.Complete {
+		t.Fatalf("未引用块不应令模型空间导出不完整: stats=%+v err=%v", stats, err)
+	}
+	insert := "  0\nINSERT\n  5\n21\n  8\n0\n  2\nUNREF\n 10\n5\n 20\n6\n 30\n0\n 41\n1\n 42\n1\n 43\n1\n"
+	referenced, err := ParseDXF(withEntity(insert))
+	if err != nil {
+		t.Fatalf("解析被引用块失败: %v", err)
+	}
+	stats, err = WriteGeoJSON(referenced, &bytes.Buffer{}, GeoJSONOptions{Mode: GeoJSONModeCAD})
+	if err != nil || stats.Complete || stats.Skipped["ACAD_PROXY"] != 1 {
+		t.Fatalf("被引用块的未知图元必须令结果不完整: stats=%+v err=%v", stats, err)
+	}
+	found := false
+	for _, diagnostic := range stats.Diagnostics {
+		found = found || diagnostic.Code == "parser_unsupported_block_entity"
+	}
+	if !found {
+		t.Fatalf("引用块的解析器跳过项缺少诊断: %+v", stats.Diagnostics)
+	}
+}
+
+// TestParseDXFBlockLayerZeroInheritanceWithoutLayerTable 验证无 LAYER 表时，嵌套块内的 0 图层继承外层 INSERT 图层。
+func TestParseDXFBlockLayerZeroInheritanceWithoutLayerTable(t *testing.T) {
+	source := "  0\nSECTION\n  2\nBLOCKS\n" +
+		"  0\nBLOCK\n  5\n10\n  2\nINNER\n 10\n0\n 20\n0\n 30\n0\n" +
+		"  0\nLINE\n  5\n11\n  8\n0\n 10\n0\n 20\n0\n 11\n2\n 21\n0\n" +
+		"  0\nENDBLK\n  5\n12\n" +
+		"  0\nBLOCK\n  5\n20\n  2\nOUTER\n 10\n0\n 20\n0\n 30\n0\n" +
+		"  0\nINSERT\n  5\n21\n  8\n0\n  2\nINNER\n 10\n4\n 20\n0\n 30\n0\n" +
+		"  0\nENDBLK\n  5\n22\n  0\nENDSEC\n" +
+		"  0\nSECTION\n  2\nENTITIES\n" +
+		"  0\nINSERT\n  5\n30\n  8\nOUTER_LAYER\n  2\nOUTER\n 10\n10\n 20\n0\n 30\n0\n" +
+		"  0\nENDSEC\n  0\nEOF\n"
+	doc, err := ParseDXF([]byte(source))
+	if err != nil {
+		t.Fatalf("解析 DXF 失败: %v", err)
+	}
+	var output bytes.Buffer
+	stats, err := WriteGeoJSON(doc, &output, GeoJSONOptions{Mode: GeoJSONModeCAD})
+	if err != nil {
+		t.Fatalf("导出 GeoJSON 失败: %v", err)
+	}
+	if !stats.Complete {
+		t.Fatalf("嵌套块展开不完整: %+v", stats)
+	}
+	var result struct {
+		Features []struct {
+			Properties struct {
+				Layer     string   `json:"layer"`
+				BlockPath []string `json:"block_path"`
+			} `json:"properties"`
+		} `json:"features"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &result); err != nil {
+		t.Fatalf("解析 GeoJSON 输出失败: %v", err)
+	}
+	if len(result.Features) != 1 {
+		t.Fatalf("嵌套块内 LINE 应生成一个 Feature，实际 %d", len(result.Features))
+	}
+	feature := result.Features[0]
+	if feature.Properties.Layer != "OUTER_LAYER" {
+		t.Errorf("块内 0 图层未继承外层 INSERT 图层: %q", feature.Properties.Layer)
+	}
+	if len(feature.Properties.BlockPath) != 2 || !strings.HasPrefix(feature.Properties.BlockPath[0], "OUTER@") || !strings.HasPrefix(feature.Properties.BlockPath[1], "INNER@") {
+		t.Errorf("嵌套块路径不符: %v", feature.Properties.BlockPath)
 	}
 }
 

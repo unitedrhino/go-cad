@@ -206,6 +206,63 @@ func TestDecodeLwPolylineClosedWithBulges(t *testing.T) {
 	}
 }
 
+// TestDecodeLwPolylineClosedDWGFlags 验证 DWG LWPOLYLINE 的 0x200 闭合位与 0x210 闭合加 bulge 位被独立解码，DXF 组码语义不参与此位流解析。
+func TestDecodeLwPolylineClosedDWGFlags(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		flags     uint16
+		wantClose bool
+		wantBulge bool
+	}{
+		{name: "closed", flags: lwFlagClosed, wantClose: true},
+		{name: "closed_with_bulge", flags: lwFlagClosed | lwFlagHasBulges, wantClose: true, wantBulge: true},
+		{name: "open_with_bulge", flags: lwFlagHasBulges, wantBulge: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := testsupport.WriteEntityPrefix(testsupport.NewBitWriter(), 0x4D)
+			testsupport.WriteCommonHead(w, 12, 2)
+			w.BS(test.flags)
+			w.BL(3)
+			if test.wantBulge {
+				w.BL(3)
+			}
+			w.RD(0)
+			w.RD(0)
+			w.DD(10, 0)
+			w.DD(0, 0)
+			w.DD(0, 10)
+			w.DD(10, 0)
+			if test.wantBulge {
+				w.BD(0)
+				w.BD(0)
+				w.BD(0.5)
+			}
+			r := bitstream.NewBitStream(w.Bytes())
+			_, _ = r.ReadUMC()
+			_, _ = r.ReadOT()
+			head, err := ParseEntityHead(r, 0, FeatMaterialFlags|FeatVisualStyles|FeatDSBinary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded, err := decodeLwPolyline(r, &head, 30, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			polyline := decoded.(*EntLwPolyline)
+			if polyline.Flags != test.flags || polyline.Closed != test.wantClose {
+				t.Fatalf("DWG flags 闭合语义错误: flags=%#x closed=%t want=%t", polyline.Flags, polyline.Closed, test.wantClose)
+			}
+			wantLastBulge := 0.0
+			if test.wantBulge {
+				wantLastBulge = 0.5
+			}
+			if len(polyline.Vertices) != 3 || len(polyline.Bulges) != 3 || polyline.Bulges[2] != wantLastBulge {
+				t.Fatalf("LWPOLYLINE 顶点或 bulge 解码错误: vertices=%v bulges=%v wantLastBulge=%g", polyline.Vertices, polyline.Bulges, wantLastBulge)
+			}
+		})
+	}
+}
+
 func TestDecodeTextFromBits(t *testing.T) {
 	w := testsupport.WriteEntityPrefix(testsupport.NewBitWriter(), 0x01)
 	testsupport.WriteCommonHead(w, 13, 2)
