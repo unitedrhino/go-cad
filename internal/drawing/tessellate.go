@@ -566,14 +566,14 @@ func TessLwPolyline(e *entity.EntLwPolyline, t Xform) []Stroke {
 	// 免反复翻倍扩容（pprof 渲染分配 ~21%）
 	out := make([]Stroke, 0, len(e.Vertices)+8)
 	n := len(e.Vertices)
-	if n == 0 {
+	if n < 2 {
 		return nil
 	}
 	emitArc := func(p1, p2 entity.Point2, bulge float64) {
 		theta := 4 * math.Atan(bulge)
 		// 弦中点到圆心的距离
 		chord := math.Hypot(p2.X-p1.X, p2.Y-p1.Y)
-		if chord < 1e-12 {
+		if chord == 0 {
 			return
 		}
 		r := chord / (2 * math.Sin(math.Abs(theta)/2))
@@ -595,16 +595,20 @@ func TessLwPolyline(e *entity.EntLwPolyline, t Xform) []Stroke {
 		}
 		return 0
 	}
-	for i := 0; i < n-1; i++ {
+	segments := n - 1
+	if e.IsClosed() && !e.IsClosedByGeometry() {
+		segments = n
+	}
+	for i := 0; i < segments; i++ {
+		j := (i + 1) % n
 		p1 := t.Apply(e.Vertices[i])
-		p2 := t.Apply(e.Vertices[i+1])
+		p2 := t.Apply(e.Vertices[j])
 		if b := bulgeAt(i); b != 0 {
 			emitArc(p1, p2, b)
 		} else {
 			out = append(out, Stroke{p1.X, p1.Y, p2.X, p2.Y})
 		}
 	}
-	// 几何闭合（首尾顶点重合）时最后一段已回到起点，无需回连段
 	return out
 }
 

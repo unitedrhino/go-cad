@@ -32,7 +32,7 @@ expression, aligned bit-by-bit against the LibreDWG specification.
 - 📥 **JSON input** — consumes LibreDWG-style gold JSON directly (41 entity types)
 - 🧱 **Structured forward writing** — any in-memory `Document` (from JSON/DXF/your own code) can be written to DWG without a source file
 - 🛡️ **Industrial reliability** — 147-file official corpus throughput with zero bugs, 1000+ mutation-fuzz variants with zero panics, auto-clarity retry built into rendering
-- 💻 **CLI included** — `dwg2png` renders DWG/DXF to PNG, SVG or PDF, with per-sheet splitting (PDF as one multi-page file); `caddocling` emits a structured manifest (sheets + texts + image list) for AI pipelines and unitedrhino/docling
+- 💻 **CLI included** — `dwg2png` renders DWG/DXF to PNG, SVG or PDF, with per-sheet splitting (PDF as one multi-page file); `dwg2geojson` exports 2D geometry; `caddocling` emits a structured manifest (sheets + texts + image list) for AI pipelines and unitedrhino/docling
 - 🤝 **Docling integration** *(unitedrhino's document-parsing library natively supports CAD input)* — [unitedrhino/docling](https://github.com/unitedrhino/docling) integrates go-cad natively, so `.dwg`/`.dxf`/`.dxfb` flow through the same parsing pipeline as PDF/Word
 
 ## Multilingual drawing support
@@ -161,7 +161,35 @@ go run ./cmd/dwg2png drawing.dwg -sheets -o s.png      # smart sheet split:
 go run ./cmd/caddocling drawing.dwg -o out             # structured manifest (sheets + texts +
                                                        # image list) for AI pipelines and
                                                        # unitedrhino/docling
+go run ./cmd/dwg2geojson -input drawing.dwg -output drawing.geojson -wgs84
+                                                       # explicitly assert the input is already WGS 84
+go run ./cmd/dwg2geojson -input drawing.dxf -output drawing.geojson -cad-local -curve-tolerance 0.01 -max-total-vertices 1000000
+                                                       # preserve CAD coordinates; bound aggregate vertices
 ```
+
+### GeoJSON export
+
+The library API is `cad.WriteGeoJSON(doc, writer, options)`. WGS 84 mode requires a caller supplied CAD-to-longitude/latitude transform. If the input is already WGS 84, pass an explicit identity transform. The CLI's `-wgs84` flag is that assertion: it checks finite values and longitude/latitude ranges, but ranges cannot prove the source CRS. Use the library API for other projections. go-cad does not automatically interpret DWG GEODATA and does not add a projection dependency.
+
+```go
+var out bytes.Buffer
+stats, err := cad.WriteGeoJSON(doc, &out, cad.GeoJSONOptions{
+    Mode: cad.GeoJSONModeWGS84,
+    Transform: func(x, y float64) (float64, float64, error) {
+        return x, y, nil // only when the input coordinates are already WGS 84
+    },
+    CurveTolerance: 0.01, // drawing units; not a geographic error guarantee after nonlinear transforms
+    MaxTotalVertices: 1000000,
+})
+if err != nil { panic(err) }
+if !stats.Complete {
+    // Inspect stats.Skipped, stats.Diagnostics, and stats.DiagnosticsSummary; output contains only reliably exportable features.
+}
+```
+
+The first release emits 2D `Point` and `LineString` geometries for POINT, LINE, LWPOLYLINE, 2D POLYLINE, CIRCLE, ARC, ELLIPSE, and SPLINEs with complete control-point data that are degree three or lower, use a clamped knot vector, and carry finite positive weights. It recursively expands ordinary INSERTs with readable block base points. Feature properties retain entity type, a hexadecimal string source handle, layer name/handle, and block instance path. Feature `id` is an export-order sequence, not a stable cross-file identifier. Closed outlines remain LineStrings; areas are not inferred. Z/elevation, text, fills, 3D solids, and other unsupported entities are not turned into invented geometry. Fit-point SPLINEs without a complete control-point and knot representation are skipped with a `fit_spline_unsupported` diagnostic because the parsed data cannot guarantee curve error; when the control representation is complete, it is used to evaluate the curve. SPLINEs above degree three, with unclamped end knots, or with non-positive weights are skipped with diagnostics such as `spline_degree_unsupported`, `spline_knot_vector_unsupported`, or `spline_weights_unsupported`; interior knot multiplicity above the degree is skipped with `invalid_spline_knots`; `discontinuous_spline` means adjacent knot spans are geometrically discontinuous and cannot be safely joined into a single LineString. Parse-stage failures also affect completeness: DWG decode failures are counted under `parser_decode_failure`, while unmodeled DXF model-space entities and unmodeled sub-entities inside referenced blocks are counted under `parser_unsupported_entity` and `parser_unsupported_block_entity`. Unknown OCS, MINSERT, missing/cyclic blocks, exhausted entity/vertex budgets, and curve vertex limits also produce diagnostics and set `Stats.Complete=false`. When incomplete, the output contains only reliably exportable features; in contrast, a WGS 84 geometry crossing the antimeridian, a failed coordinate transform, or out-of-range/non-finite transformed coordinates are hard errors that return an error and write no result. CAD-local mode emits planar coordinates without a legacy `crs` field and does not meet RFC 7946 geographic-coordinate semantics. The CLI writes usable partial output and exits non-zero when the result is incomplete. `Stats.Diagnostics` keeps at most 1000 detail entries; beyond that it sets `diagnostics_truncated=true` and omits the rest, while `Stats.DiagnosticsSummary` (JSON `diagnostics_summary`) counts diagnostics per code without any limit and therefore covers every cause, including omitted entries — so even when details are truncated (for example many `degenerate_bulge_segment_omitted` entries), callers still learn how often each kind of partial geometry loss occurred. The CLI prints the per-cause count summary before the detailed diagnostics.
+
+Write boundaries: `WriteDXF` and structured `WriteDwg` currently reject MINSERT rather than silently degrading an array to one INSERT; GeoJSON skips MINSERT and reports `array_insert_unsupported` with incomplete stats. A write error does not guarantee that the destination writer is unchanged: `WriteDXF` may already have emitted sections before a later MINSERT or underlying write error; `WriteGeoJSON` builds the complete JSON first but its single `io.Writer.Write` call can still leave a prefix before returning an error; DWG's single underlying write can likewise be partial. For atomic file replacement, write to a temporary file or buffer, publish only after a nil error, and discard temporary output on failure.
 
 ## Example one-command demo
 

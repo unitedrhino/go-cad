@@ -459,6 +459,23 @@ func (r *DxfRec) point3(code int) entity.Point3 {
 	return entity.Point3{X: x, Y: y, Z: z}
 }
 
+// dxfExtrusion 读取 DXF 挤出方向；未显式写出时按规范默认法向 (0,0,1)。
+func dxfExtrusion(rec *DxfRec) entity.Point3 {
+	if _, ok := rec.first(210); !ok {
+		return entity.Point3{Z: 1}
+	}
+	return rec.point3(210)
+}
+
+// preserveDxfExtrusion 将 DXF 挤出方向保存到实体公共扩展字段供二维导出校验。
+func preserveDxfExtrusion(base *entity.BaseEntity, rec *DxfRec) {
+	if base.Extra == nil {
+		base.Extra = make(map[string]any)
+	}
+	extrusion := dxfExtrusion(rec)
+	base.Extra["extrusion"] = []float64{extrusion.X, extrusion.Y, extrusion.Z}
+}
+
 // hexHandle 句柄类组码值（十六进制字符串，二进制编码同样是 hex 文本）。
 func (r *DxfRec) hexHandle(code int) (uint64, bool) {
 	if p, ok := r.first(code); ok {
@@ -601,7 +618,7 @@ func (st *DxfState) buildBlockEntity(rec *DxfRec, blockHandle uint64) {
 var dxfSupportedEntities = map[string]bool{
 	"LINE": true, "CIRCLE": true, "ARC": true, "POINT": true, "ELLIPSE": true,
 	"TEXT": true, "MTEXT": true, "LWPOLYLINE": true, "POLYLINE": true,
-	"VERTEX": true, "INSERT": true, "ATTRIB": true, "SOLID": true,
+	"VERTEX": true, "INSERT": true, "MINSERT": true, "ATTRIB": true, "SOLID": true,
 	"TRACE": true, "3DFACE": true, "RAY": true, "XLINE": true, "SPLINE": true,
 	// 批次 R：复杂实体（DIMENSION 各型/HATCH/LEADER/MULTILEADER/MLINE/
 	// TOLERANCE/VIEWPORT），组码构造对照 in_dxf.c + DWG 侧同名解码器
@@ -627,6 +644,20 @@ func (st *DxfState) buildEntity(rec *DxfRec, mode uint8, owner uint64) any {
 	}
 	if !dxfSupportedEntities[rec.Typ] {
 		st.unsupported++
+		if mode == 2 {
+			if st.Doc.UnsupportedEntityCounts == nil {
+				st.Doc.UnsupportedEntityCounts = make(map[string]int)
+			}
+			st.Doc.UnsupportedEntityCounts[rec.Typ]++
+		} else if mode == 0 && owner != 0 {
+			if st.Doc.UnsupportedBlockEntityCounts == nil {
+				st.Doc.UnsupportedBlockEntityCounts = make(map[uint64]map[string]int)
+			}
+			if st.Doc.UnsupportedBlockEntityCounts[owner] == nil {
+				st.Doc.UnsupportedBlockEntityCounts[owner] = make(map[string]int)
+			}
+			st.Doc.UnsupportedBlockEntityCounts[owner][rec.Typ]++
+		}
 		return nil
 	}
 
@@ -634,25 +665,29 @@ func (st *DxfState) buildEntity(rec *DxfRec, mode uint8, owner uint64) any {
 	var ent any
 	switch rec.Typ {
 	case "LINE":
+		preserveDxfExtrusion(base, rec)
 		ent = &entity.EntLine{BaseEntity: *base, Start: rec.point3(10), End: rec.point3(11)}
 	case "CIRCLE":
 		radius, _ := rec.floatVal(40)
+		preserveDxfExtrusion(base, rec)
 		ent = &entity.EntCircle{BaseEntity: *base, Center: rec.point3(10), Radius: radius}
 	case "ARC":
 		radius, _ := rec.floatVal(40)
 		a0, _ := rec.floatVal(50)
 		a1, _ := rec.floatVal(51)
+		preserveDxfExtrusion(base, rec)
 		ent = &entity.EntArc{BaseEntity: *base, Center: rec.point3(10), Radius: radius,
 			AngleStart: a0 * math.Pi / 180, AngleEnd: a1 * math.Pi / 180}
 	case "POINT":
 		rot, _ := rec.floatVal(50)
+		preserveDxfExtrusion(base, rec)
 		ent = &entity.EntPoint{BaseEntity: *base, Location: rec.point3(10), Rotation: rot * math.Pi / 180}
 	case "ELLIPSE":
 		ratio, _ := rec.floatVal(40)
 		sa, _ := rec.floatVal(41)
 		ea, _ := rec.floatVal(42)
 		ent = &entity.EntEllipse{BaseEntity: *base, Center: rec.point3(10),
-			MajorAxis: rec.point3(11), Ratio: ratio,
+			MajorAxis: rec.point3(11), Extrusion: dxfExtrusion(rec), Ratio: ratio,
 			StartAng: sa, EndAng: ea}
 	case "TEXT":
 		ent = st.buildText(rec, base)
@@ -664,7 +699,7 @@ func (st *DxfState) buildEntity(rec *DxfRec, mode uint8, owner uint64) any {
 		ent = st.buildPolyline(rec, base)
 	case "VERTEX":
 		ent = st.buildVertex(rec, base)
-	case "INSERT":
+	case "INSERT", "MINSERT":
 		ent = st.buildInsert(rec, base)
 	case "ATTRIB":
 		ent = st.buildAttrib(rec, base)
@@ -715,11 +750,12 @@ func (st *DxfState) dxfBase(rec *DxfRec, mode uint8, owner uint64) *entity.BaseE
 		}
 	}
 	return &entity.BaseEntity{
-		Handle: st.RecordHandle(rec),
-		Color:  dxfEntityColor(rec),
-		Layer:  st.layerHandle(rec.str(8)),
-		Owner:  owner,
-		Mode:   mode,
+		Handle:   st.RecordHandle(rec),
+		Color:    dxfEntityColor(rec),
+		Layer:    st.layerHandle(rec.str(8)),
+		Owner:    owner,
+		Mode:     mode,
+		TypeName: rec.Typ,
 	}
 }
 
@@ -757,7 +793,7 @@ func (st *DxfState) layerHandle(name string) uint64 {
 	h := st.NextHandle
 	st.NextHandle++
 	st.layerByName[name] = h
-	st.Doc.LayerColors[h] = LayerColor{Index: 7}
+	st.Doc.LayerColors[h] = LayerColor{Index: 7, Name: name}
 	return h
 }
 
@@ -824,9 +860,10 @@ func (st *DxfState) buildMText(rec *DxfRec, base *entity.BaseEntity) any {
 // buildLwPolyline LWPOLYLINE：顶点按 10/20 对序收集，42 凸度关联最近
 // 顶点（DXF 逐顶点交错写出），43 常量宽、38 标高、70 标志。
 func (st *DxfState) buildLwPolyline(rec *DxfRec, base *entity.BaseEntity) any {
-	lw := &entity.EntLwPolyline{BaseEntity: *base}
+	lw := &entity.EntLwPolyline{BaseEntity: *base, Extrusion: dxfExtrusion(rec)}
 	if v, ok := rec.intVal(70); ok {
 		lw.Flags = uint16(v)
+		lw.Closed = v&1 != 0
 	}
 	if w, ok := rec.floatVal(43); ok {
 		lw.ConstWidth = w
@@ -895,7 +932,7 @@ func (st *DxfState) buildPolyline(rec *DxfRec, base *entity.BaseEntity) any {
 		st.curPolylineHost = m
 		return m
 	default:
-		p2 := &entity.EntPolyline2d{BaseEntity: *base, Flags: uint16(flags & 0xFFFF)}
+		p2 := &entity.EntPolyline2d{BaseEntity: *base, Flags: uint16(flags & 0xFFFF), Extrusion: dxfExtrusion(rec)}
 		st.curPolylineHost = p2
 		return p2
 	}
@@ -986,12 +1023,18 @@ func bulgeOf(rec *DxfRec) float64 {
 	return b
 }
 
-// buildInsert INSERT：块名（2）解析为块定义句柄，插入点（10）、缩放
-// （41/42/43，缺省 1）、旋转（50，度）、66 属性跟随标志。
+// buildInsert INSERT/MINSERT：读取块引用、二维变换、挤出方向与属性跟随标志。
+// MINSERT 阵列语义（DXF 专有）：70=列数、71=行数、44=列间距、45=行间距；
+// MINSERT 记录本身即表示阵列，即使为 1×1 默认值也必须保留类型与参数，
+// 供 GeoJSON 端明确诊断、写出端保守拒绝；渲染仍按单实例
+// （旧行为，只画基准插入点那一帧）。
 func (st *DxfState) buildInsert(rec *DxfRec, base *entity.BaseEntity) any {
 	ins := &entity.EntInsert{BaseEntity: *base,
-		Position: rec.point3(10),
-		Scale:    entity.Point3{X: 1, Y: 1, Z: 1}}
+		Position:  rec.point3(10),
+		Scale:     entity.Point3{X: 1, Y: 1, Z: 1},
+		ArrayRows: 1,
+		ArrayCols: 1,
+		Extrusion: dxfExtrusion(rec)}
 	if name := rec.str(2); name != "" {
 		ins.BlockHeader = st.BlockHandle(name)
 	}
@@ -1006,6 +1049,24 @@ func (st *DxfState) buildInsert(rec *DxfRec, base *entity.BaseEntity) any {
 	}
 	if rot, ok := rec.floatVal(50); ok {
 		ins.Rotation = rot * math.Pi / 180
+	}
+	// DXF MINSERT 标准组码：70/44 为列数与列间距，71/45 为行数与行间距。
+	if n, ok := rec.intVal(71); ok {
+		ins.ArrayRows = n
+	}
+	if n, ok := rec.intVal(70); ok {
+		ins.ArrayCols = n
+	}
+	if v, ok := rec.floatVal(45); ok {
+		ins.ArrayRowSpacing = v
+	}
+	if v, ok := rec.floatVal(44); ok {
+		ins.ArrayColSpacing = v
+	}
+	if rec.Typ == "MINSERT" {
+		ins.IsArray = true
+		base.TypeName = "MINSERT"
+		ins.TypeName = "MINSERT"
 	}
 	if attribs, ok := rec.intVal(66); ok && attribs == 1 {
 		st.curInsert = ins
@@ -1113,9 +1174,8 @@ func (st *DxfState) buildAttdef(rec *DxfRec, base *entity.BaseEntity) any {
 	return a
 }
 
-// buildSpline SPLINE：70 标志、71 阶数、节点（40*）、控制点（10*）、
-// 拟合点（11*）、拟合容差（43）。scenario 按拟合点有无推断（渲染仅
-// 用控制点）。
+// buildSpline SPLINE：70 标志、71 阶数、节点（40*）、权重（41*）、控制点（10*）、
+// 拟合点（11*）与容差。scenario 按拟合点有无推断（渲染仅用控制点）。
 func (st *DxfState) buildSpline(rec *DxfRec, base *entity.BaseEntity) any {
 	s := &entity.EntSpline{BaseEntity: *base, Scenario: 1}
 	if f, ok := rec.intVal(70); ok {
@@ -1131,6 +1191,9 @@ func (st *DxfState) buildSpline(rec *DxfRec, base *entity.BaseEntity) any {
 	}
 	for _, p := range rec.all(40) {
 		s.Knots = append(s.Knots, p.floatValue())
+	}
+	for _, p := range rec.all(41) {
+		s.Weights = append(s.Weights, p.floatValue())
 	}
 	// 点分量按 (code, code+10, code+20) 三元组顺序配对
 	collect3 := func(code int) []entity.Point3 {

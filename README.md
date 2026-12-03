@@ -25,7 +25,7 @@
 - 📥 **JSON 输入**：直接消费 LibreDWG 风格 gold JSON（41 种实体）
 - 🧱 **结构化正向写出**：JSON/DXF/内存构造的 Document 均可直接写出 DWG（等价官方 dxf2dwg / dwgwrite -I json 核心能力）
 - 🛡️ **工业级可靠性**：147 个官方语料全量吞吐零 bug、千级变异模糊零 panic、出图自动清晰度保障（不达标自动提升分辨率重渲）
-- 💻 **CLI 内置**：`dwg2png` 支持 DWG/DXF → PNG/SVG/PDF，含智能拆图模式（PDF 为单文件多页）；`caddocling` 输出结构化 manifest（图框+文本+图片清单），供 AI 管线与联犀 docling 消费
+- 💻 **CLI 内置**：`dwg2png` 支持 DWG/DXF → PNG/SVG/PDF，含智能拆图模式（PDF 为单文件多页）；`dwg2geojson` 导出二维几何；`caddocling` 输出结构化 manifest（图框+文本+图片清单），供 AI 管线与联犀 docling 消费
 - 🤝 **Docling 集成**（联犀文档解析库原生支持 CAD 输入）：[unitedrhino/docling](https://github.com/unitedrhino/docling) 原生集成 go-cad，`.dwg`/`.dxf`/`.dxfb` 与 PDF/Word 等走同一条解析管线
 
 ## 多语言文本支持
@@ -140,7 +140,35 @@ go run ./cmd/dwg2png drawing.dwg -sheets -o s.png      # 智能拆图：
                                                        # 首张固定整图全览
 go run ./cmd/caddocling drawing.dwg -o out             # 结构化 manifest（图框+文本+图片清单），
                                                        # 供 AI 管线与联犀 docling 消费
+go run ./cmd/dwg2geojson -input drawing.dwg -output drawing.geojson -wgs84
+                                                       # 输入坐标已是 WGS 84 时显式确认；不执行投影
+go run ./cmd/dwg2geojson -input drawing.dxf -output drawing.geojson -cad-local -curve-tolerance 0.01 -max-total-vertices 1000000
+                                                       # 显式输出 CAD 本地坐标，并限制累计顶点数
 ```
+
+### GeoJSON 导出
+
+库 API 为 `cad.WriteGeoJSON(doc, writer, options)`。WGS 84 模式必须传入调用方负责的坐标转换函数；若 CAD 坐标本身已是经纬度，可显式提供恒等转换。`dwg2geojson -wgs84` 表示用户确认输入就是 WGS 84，只做有限值与经纬度范围检查，数值范围不能证明坐标系正确。复杂投影请使用库 API；go-cad 不自动解读 DWG GEODATA，也不内置投影依赖。
+
+```go
+var out bytes.Buffer
+stats, err := cad.WriteGeoJSON(doc, &out, cad.GeoJSONOptions{
+    Mode: cad.GeoJSONModeWGS84,
+    Transform: func(x, y float64) (float64, float64, error) {
+        return x, y, nil // 仅当输入坐标已确认为 WGS 84 时使用恒等转换
+    },
+    CurveTolerance: 0.01, // CAD 图纸单位；转换后不代表地理空间误差
+    MaxTotalVertices: 1000000,
+})
+if err != nil { panic(err) }
+if !stats.Complete {
+    // 检查 stats.Skipped、stats.Diagnostics 与 stats.DiagnosticsSummary；输出文件只包含可靠导出的要素。
+}
+```
+
+首版输出二维 `Point` 和 `LineString`，支持 POINT、LINE、LWPOLYLINE、二维 POLYLINE、CIRCLE、ARC、ELLIPSE，以及次数不超过三次、具备夹持节点向量且权重有限为正的完整控制点 SPLINE，并递归展开具有可读块基点的普通 INSERT；保留图元类型、十六进制字符串句柄、图层名/句柄与块实例路径。Feature `id` 是本次遍历序号，不是跨文件稳定标识。闭合轮廓仍是 LineString，不推断面；Z、高程、文字、填充、3D 实体和其他不支持图元不会伪造为几何。拟合点模式若未同时保留完整控制点和节点向量，会以 `fit_spline_unsupported` 诊断跳过，因为解析结果不足以保证曲线误差；控制表示完整时按控制曲线求值。高于三次、非夹持节点或非正权重的 SPLINE 分别以 `spline_degree_unsupported`、`spline_knot_vector_unsupported`、`spline_weights_unsupported` 等诊断跳过；节点重数超过次数上限以 `invalid_spline_knots` 诊断跳过；`discontinuous_spline` 表示相邻节点段在几何上不连续，不能安全连接为单一 LineString。解析阶段失败的对象同样影响完整性：DWG 解码失败计入 `parser_decode_failure`，DXF 模型空间未建模实体与被引用块内未建模子图元分别计入 `parser_unsupported_entity`、`parser_unsupported_block_entity`。未知 OCS、MINSERT、缺失/循环块、实体/总顶点预算耗尽及无法满足曲线顶点上限也会形成诊断，令 `Stats.Complete=false`。不完整时输出只包含可靠导出的要素；而 WGS 84 几何跨日期变更线、坐标转换失败或产生越界/非有限坐标属于硬错误，直接返回错误且不写出结果。CAD 本地模式不符合 RFC 7946 地理坐标语义，不写旧式 `crs` 字段。CLI 会写出可用的部分结果并在不完整时以非零状态退出。`Stats.Diagnostics` 最多保留 1000 条明细，超出部分置 `diagnostics_truncated=true` 后省略；`Stats.DiagnosticsSummary`（JSON `diagnostics_summary`）按诊断代码计数且不受上限影响，覆盖包括被省略条目在内的全部原因，因此即使明细截断（如大量 `degenerate_bulge_segment_omitted`），调用者仍能知道每种部分几何损失发生了多少。CLI 在详细诊断之前输出按原因计数汇总。
+
+写出边界：`WriteDXF` 与结构化 `WriteDwg` 当前拒绝 MINSERT，不会将阵列静默降级为单个 INSERT；GeoJSON 则跳过 MINSERT 并通过 `array_insert_unsupported` 诊断标记不完整。写出返回 error 不保证目标 writer 未变化：`WriteDXF` 可能已输出部分段后才遇到 MINSERT 或底层写入错误；`WriteGeoJSON` 虽先生成完整 JSON，再调用一次 `io.Writer.Write`，该调用仍可能在报错前写入一段前缀；DWG 的底层单次写入同样可能部分成功。需要原子替换文件时，应先写入临时文件或缓冲区，仅在返回 nil 后发布，失败则丢弃临时输出。
 
 ## Example 一键演示
 
